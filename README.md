@@ -12,7 +12,9 @@ docker compose up -d --build
 
 打开 <http://localhost:8000>（宿主机端口可用 `WEB_PORT=8080 docker compose up -d` 覆盖）。
 
-- Web（Flask + gunicorn）：<http://localhost:8000>
+- Web（Flask + gunicorn，2 个 worker 进程）：<http://localhost:8000>
+- 采样器 `sampler`：唯一执行完整采集的进程，结果写入 `ops_sample`
+- 执行器 `worker`：持有暂留事务、执行 CIC / 清理 / 提交回滚
 - PostgreSQL：compose 内网 `db:5432`；宿主机映射在 `127.0.0.1:15432`（可用 `DB_PORT` 覆盖），
   账号/密码/库：`orders / orders / ordersdb`
 - 示例数据：200,000 条订单（首次初始化时写入），**默认没有** `idx_orders_created_at`
@@ -25,6 +27,36 @@ docker compose exec db psql -U orders -d ordersdb -c \
   "SELECT c.relname, i.indisvalid, i.indisready
      FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
     WHERE c.relname='idx_orders_created_at';"
+```
+
+## 多标签页轮询与共享采样
+
+打开多个标签页时，**不会**每个标签页各查一遍索引、会话和订单；两个 Web worker 也不各查一遍：
+
+1. 只有 `sampler.py` 一个进程执行完整采集，写入 `ops_sample` 单行快照；
+2. 所有标签页与所有 Web 进程都只读这一行（`GET /api/status` 不碰
+   `pg_index / pg_stat_activity / orders`）；
+3. 相邻两轮完整采集的**启动时间至少相隔 2 秒**（`SAMPLE_INTERVAL_S`）；
+   上一轮结束后才会启动下一轮，慢采集也不会重叠（另有会话级 advisory lock 兜底）；
+4. 每轮采集设置 `statement_timeout`（默认 4s），卡住的查询按失败处理，不会把采样挂死。
+
+页面新鲜度规则：
+
+- 页面按“采样开始时间”自己老化，**距采样开始超过 5 秒即标记过期**（黄色横幅），
+  即使接口暂时拿不到新数据也会在本地翻红；
+- **采样失败**时继续显示上一份状态，并标记失败/过期；采样恢复后自动更新；
+- **采样慢**时显示上一份状态并标记过期（横幅提示“新一轮采样仍在进行”）；
+- **快单或索引操作返回成功回执后**，发起操作的页面先显示回执与“等待刷新”提示；
+  只有**在该操作完成之后才启动的采样**（`sampled_at > 回执 observed_at`）才会更新状态，
+  操作前启动的采样不会把页面“回退”到旧数据；
+- 执行器 `worker` 停机不影响采样：只要数据库在线，页面继续显示索引/订单实况，
+  同时明确提示“执行器离线”；执行器恢复后自动恢复在线状态。
+
+`docker compose stop worker` 可复现“执行器掉线但采样继续”的场景：
+
+```bash
+docker compose stop worker      # 页面：执行器离线，索引/订单状态仍在刷新
+docker compose start worker     # 自动恢复在线
 ```
 
 ## 推荐验收路径（对应需求）
@@ -54,7 +86,8 @@ docker compose exec db psql -U orders -d ordersdb -c \
    docker compose restart web
    ```
 
-   Web 是无状态的，索引状态每次都从 `pg_index` / `pg_stat_activity` 对账：
+   Web 是无状态的，索引状态每次由 `sampler` 从 `pg_index` / `pg_stat_activity` 对账并写入
+   共享快照，页面只读该快照（因此多开标签页、两个 Web worker 也只采集一次）：
    - 已可用的索引 → 保留并显示“成功”，不会重复创建或删除；
    - 正在构建（`pg_stat_activity` 有活动的 `CREATE INDEX CONCURRENTLY` 会话）→
      显示“构建中”，清理按钮禁用，服务端清理接口返回 `409 BUILD_IN_PROGRESS`，
@@ -62,22 +95,28 @@ docker compose exec db psql -U orders -d ordersdb -c \
    - 无活动会话但 `indisvalid=false` → 才认定为取消/失败后的残留，允许清理。
 
    暂留事务和构建连接由独立的 `worker` 服务持有，因此只 `restart web` 时，
-   暂留事务不会断、构建不会停，刷新后 PID 保持不变。
+   暂留事务不会断、构建不会停，刷新后 PID 保持不变。采样器 `sampler` 也是独立服务，
+   重启 web 或停止 worker 都不会中断采样（停止 worker 时页面会明确显示“执行器离线”）。
 
 ## 架构
 
 ```
-浏览器 ──> web (Flask/gunicorn, 无状态)
-              │  读：pg_index / pg_stat_activity / ops_*
-              │  写：ops_command + NOTIFY
-              v
-          PostgreSQL 16  <──轮询/NOTIFY── worker（持有暂留事务、CIC 构建、清理连接）
+浏览器标签页 × N ──> web (Flask/gunicorn ×2，无状态)
+     （只读快照）        │  读：ops_sample（单行共享快照）
+                        │  操作判断：实时 pg_index / pg_stat_activity
+                        │  写：ops_command + NOTIFY
+                        v
+     PostgreSQL 16 <──共享采样（单轮、≥2s 间隔）── sampler
+                   <──轮询/NOTIFY── worker（持有暂留事务、CIC 构建、清理连接）
 ```
 
-- `app/web.py`：页面与 JSON API、状态对账入口、直接提交的短事务订单。
-- `app/common.py`：**数据库实况 → 统一状态** 的对账逻辑（phase 判定、阻挡事务识别）。
+- `app/sampler.py`：**唯一**做完整采集的进程，把结果写入 `ops_sample`。
+  与执行器独立：`docker compose stop worker` 后采样照常进行。
+- `app/web.py`：页面与 JSON API；`GET /api/status` 只读共享快照，
+  操作回执附带数据库时钟 `observed_at`；索引操作仍用实时库况判断。
+- `app/common.py`：数据库实况 → 统一状态的对账逻辑、共享快照读写与过期判定。
 - `app/worker.py`：执行 `hold_begin/commit/rollback`、`index_create`、`index_cleanup`。
-- `db/init.sql`：`orders` 示例数据与 `ops_command / ops_hold / ops_meta` 辅助表。
+- `db/init.sql`：`orders` 示例数据与 `ops_command / ops_hold / ops_meta / ops_sample` 辅助表。
 
 状态阶段 `phase`：`absent | building | waiting_old_tx | cleaning | invalid | ready`。
 
@@ -87,7 +126,7 @@ docker compose exec db psql -U orders -d ordersdb -c \
 | --- | --- | --- |
 | GET | `/` | 操作页 |
 | GET | `/api/health` | 健康检查 |
-| GET | `/api/status` | 数据库实况全量状态（索引/构建会话/暂留事务/阻挡者/操作记录） |
+| GET | `/api/status` | 共享采样快照 + 采样元数据（`sample.seq/sampled_at/stale/stale_reason`） |
 | POST | `/api/hold/begin` | 开启事务并写入一笔订单，保持不提交（由 worker 持有） |
 | POST | `/api/hold/commit` | 提交暂留订单，旧事务结束 |
 | POST | `/api/hold/rollback` | 回滚暂留订单 |
@@ -96,6 +135,9 @@ docker compose exec db psql -U orders -d ordersdb -c \
 | POST | `/api/index/retry` | 重试；残留未清理时 `409 CLEANUP_REQUIRED` |
 | POST | `/api/index/cancel` | `pg_cancel_backend` 取消在途构建 |
 | POST | `/api/index/cleanup` | 清理无效索引；构建中 `409 BUILD_IN_PROGRESS`，有效索引 `409 INDEX_VALID` |
+
+所有 POST 操作回执（含 409 拒绝）都带 `observed_at`（数据库时钟），供页面判断
+“哪一轮采样才算操作后的新状态”。
 
 ## 为什么取消/失败后会有无效索引？
 
@@ -118,6 +160,7 @@ cd app
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 export DATABASE_URL='postgresql://orders:orders@127.0.0.1:5432/ordersdb'
+python sampler.py &    # 共享采样（页面状态来源）
 python worker.py &     # 执行器
 python web.py          # http://127.0.0.1:8000
 ```

@@ -38,6 +38,27 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Shared status sampler: exactly one full collection at a time, starts of
+  # consecutive rounds >= SAMPLE_INTERVAL_S apart, next round only after the
+  # previous one finished.  Every tab and both gunicorn workers read the single
+  # ops_sample row.  Kept separate from worker so that stopping the executor
+  # still leaves sampling running (the UI must show the executor as offline).
+  sampler:
+    build: ./app
+    image: orders-index-console-app
+    container_name: orders-sampler
+    init: true
+    command: ["python", "sampler.py"]
+    environment:
+      DATABASE_URL: postgresql://orders:orders@db:5432/ordersdb
+      PYTHONUNBUFFERED: "1"
+      SAMPLE_INTERVAL_S: "${SAMPLE_INTERVAL_S:-2}"
+      SAMPLE_MAX_AGE_S: "${SAMPLE_MAX_AGE_S:-5}"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
   web:
     build: ./app
     image: orders-index-console-app
@@ -46,11 +67,14 @@ services:
     environment:
       DATABASE_URL: postgresql://orders:orders@db:5432/ordersdb
       PORT: "8000"
+      SAMPLE_MAX_AGE_S: "${SAMPLE_MAX_AGE_S:-5}"
     ports:
       - "${WEB_PORT:-8000}:8000"
     depends_on:
       db:
         condition: service_healthy
+      sampler:
+        condition: service_started
       worker:
         condition: service_started
     healthcheck:

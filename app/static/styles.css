@@ -59,6 +59,30 @@ code {
 .chip-unknown { background: rgba(255,255,255,.18); color: #fff; }
 .chip-muted { background: rgba(255,255,255,.10); color: #d7e3ff; }
 
+.stale-banner {
+  max-width: 1440px; margin: 16px auto -4px; padding: 10px 16px;
+  display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap;
+  border-radius: 10px; background: var(--warn-bg);
+  border: 1px solid #fcd34d; color: #92400e; font-size: .88rem;
+}
+.stale-banner strong { font-size: .92rem; }
+.stale-banner[data-reason="sampling_failed"] { background: var(--danger-bg); border-color: #fca5a5; color: #991b1b; }
+
+.receipt-panel {
+  max-width: 1440px; margin: 14px auto -4px; padding: 10px 16px;
+  border-radius: 10px; font-size: .88rem; border: 1px solid #93c5fd;
+  background: var(--info-bg); color: var(--info-ink);
+}
+.receipt-panel.receipt-done { background: var(--success-bg); border-color: #86efac; color: #166534; }
+.receipt-panel .receipt-head { display: flex; gap: 9px; align-items: baseline; flex-wrap: wrap; }
+.receipt-panel .receipt-dot {
+  width: 9px; height: 9px; border-radius: 50%; background: currentColor; flex: none;
+}
+.receipt-panel.receipt-pending .receipt-dot { animation: pulse 1.1s ease-in-out infinite; }
+.receipt-panel .receipt-hint { margin-top: 3px; color: inherit; opacity: .85; }
+
+.receipt-hint { margin-top: 5px; font-size: .82rem; opacity: .85; }
+
 .layout {
   max-width: 1440px; margin: 22px auto; padding: 0 22px;
   display: grid; grid-template-columns: minmax(380px, 5fr) minmax(480px, 7fr);

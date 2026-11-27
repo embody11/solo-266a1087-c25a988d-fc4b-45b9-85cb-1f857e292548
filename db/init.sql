@@ -72,3 +72,21 @@ CREATE TABLE IF NOT EXISTS ops_meta (
     value      JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Shared status snapshot: sampler.py writes one full collection here; every
+-- browser tab and both web workers read this row instead of scanning catalogs.
+CREATE TABLE IF NOT EXISTS ops_sample (
+    id                  INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    seq                 BIGINT NOT NULL DEFAULT 0,
+    sampled_at          TIMESTAMPTZ,
+    completed_at        TIMESTAMPTZ,
+    payload             JSONB,
+    ok                  BOOLEAN NOT NULL DEFAULT FALSE,
+    error               TEXT,
+    attempt_started_at  TIMESTAMPTZ,
+    attempt_finished_at TIMESTAMPTZ,
+    in_progress         BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO ops_sample (id) VALUES (1)
+ON CONFLICT (id) DO NOTHING;

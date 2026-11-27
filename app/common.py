@@ -18,7 +18,7 @@ import time
 from datetime import datetime, timezone
 
 import psycopg2
-from psycopg2.extras import RealDictCursor
+from psycopg2.extras import Json, RealDictCursor
 
 INDEX_NAME = os.environ.get("INDEX_NAME", "idx_orders_created_at")
 TABLE_NAME = os.environ.get("TABLE_NAME", "orders")
@@ -26,6 +26,20 @@ HOLD_APP = "order-hold-tx"
 BUILDER_APP = "order-index-builder"
 CLEANER_APP = "order-index-cleaner"
 WORKER_CTRL_APP = "order-worker-ctrl"
+SAMPLER_APP = "order-status-sampler"
+
+# Shared status sampling.  One sampler process writes ops_sample; every web
+# worker and every browser tab reads that single row instead of collecting the
+# catalogs on its own.
+SAMPLE_INTERVAL_S = float(os.environ.get("SAMPLE_INTERVAL_S", "2"))
+SAMPLE_MAX_AGE_S = float(os.environ.get("SAMPLE_MAX_AGE_S", "5"))
+# Arbitrary but stable key; prevents two sampler processes (e.g. an overlapping
+# container restart) from writing rounds at the same time.
+SAMPLE_ADVISORY_LOCK = 0x4F505353  # "OPSS"
+# A hung catalog query must fail the round (and mark the snapshot stale)
+# instead of blocking sampling forever.
+SAMPLE_STATEMENT_TIMEOUT_MS = int(
+    os.environ.get("SAMPLE_STATEMENT_TIMEOUT_MS", "4000"))
 
 DEFAULT_DSN = "postgresql://orders:orders@127.0.0.1:5432/ordersdb"
 
@@ -39,10 +53,12 @@ def dsn() -> str:
 
 
 def connect(autocommit: bool = False, app_name: str | None = None,
-            connect_timeout: int = 5):
+            connect_timeout: int = 5, options: str | None = None):
     kwargs = {"connect_timeout": connect_timeout}
     if app_name:
         kwargs["application_name"] = app_name
+    if options:
+        kwargs["options"] = options
     conn = psycopg2.connect(dsn(), **kwargs)
     conn.autocommit = autocommit
     return conn
@@ -101,6 +117,26 @@ CREATE TABLE IF NOT EXISTS ops_meta (
     value      JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- One shared status snapshot, written by sampler.py and read by every web
+-- worker / browser tab.  A page never queries the catalogs for status itself.
+CREATE TABLE IF NOT EXISTS ops_sample (
+    id                  INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    seq                 BIGINT NOT NULL DEFAULT 0,
+    -- start of the last *successful* collection (the clock the UI ages from)
+    sampled_at          TIMESTAMPTZ,
+    completed_at        TIMESTAMPTZ,
+    payload             JSONB,
+    ok                  BOOLEAN NOT NULL DEFAULT FALSE,
+    error               TEXT,
+    -- latest attempt, including slow / failed / in-flight rounds
+    attempt_started_at  TIMESTAMPTZ,
+    attempt_finished_at TIMESTAMPTZ,
+    in_progress         BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO ops_sample (id) VALUES (1)
+ON CONFLICT (id) DO NOTHING;
 """
 
 
@@ -148,8 +184,8 @@ def fetch_activities(cur) -> list[dict]:
                left(query, 500) AS query,
                wait_event_type,
                wait_event,
-               extract(EPOCH FROM now() - query_start) AS query_age_s,
-               extract(EPOCH FROM now() - xact_start)  AS xact_age_s,
+               extract(EPOCH FROM now() - query_start)::float8 AS query_age_s,
+               extract(EPOCH FROM now() - xact_start)::float8  AS xact_age_s,
                query_start::text AS query_start,
                xact_start::text  AS xact_start,
                backend_start::text AS backend_start
@@ -266,8 +302,10 @@ def collect_status(conn=None) -> dict:
                 """
                 SELECT id, cmd, status, error, backend_pid,
                        params, result,
-                       extract(EPOCH FROM now() - created_at) AS age_s,
-                       to_char(created_at, 'YYYY-MM-DD HH24:MI:SS') AS created_text
+                       extract(EPOCH FROM now() - created_at)::float8 AS age_s,
+                       to_char(created_at, 'YYYY-MM-DD HH24:MI:SS') AS created_text,
+                       started_at::text  AS started_at,
+                       finished_at::text AS finished_at
                   FROM ops_command
                  ORDER BY id DESC LIMIT 14
                 """
@@ -277,7 +315,7 @@ def collect_status(conn=None) -> dict:
             cur.execute(
                 """
                 SELECT value,
-                       extract(EPOCH FROM now() - updated_at) AS age_s
+                       extract(EPOCH FROM now() - updated_at)::float8 AS age_s
                   FROM ops_meta WHERE key = 'worker_heartbeat'
                 """
             )
@@ -445,3 +483,176 @@ def _round(v, nd=2):
     if v is None:
         return None
     return round(float(v), nd)
+
+
+# ---------------------------------------------------------------------------
+# Shared sampling (ops_sample)
+# ---------------------------------------------------------------------------
+#
+# Browsers and both gunicorn workers never scan the catalogs for status:
+# sampler.py performs one full collection and stores it in ops_sample.  These
+# helpers are the only write/read path for that row.
+
+def db_now(conn=None):
+    """Return the database clock (the same clock used for sampled_at)."""
+    own_conn = conn is None
+    if own_conn:
+        conn = connect(autocommit=True)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT clock_timestamp()")
+            return cur.fetchone()[0]
+    finally:
+        if own_conn:
+            conn.close()
+
+
+def mark_sample_attempt_started(conn, started_at) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE ops_sample
+               SET attempt_started_at = %s,
+                   attempt_finished_at = NULL,
+                   in_progress = TRUE,
+                   updated_at = now()
+             WHERE id = 1
+            """,
+            (started_at,),
+        )
+
+
+def record_sample_success(conn, started_at, completed_at, payload: dict) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE ops_sample
+               SET seq = seq + 1,
+                   sampled_at = %s,
+                   completed_at = %s,
+                   payload = %s,
+                   ok = TRUE,
+                   error = NULL,
+                   in_progress = FALSE,
+                   attempt_started_at = %s,
+                   attempt_finished_at = %s,
+                   updated_at = now()
+             WHERE id = 1
+            """,
+            (started_at, completed_at, Json(payload), started_at,
+             completed_at),
+        )
+
+
+def record_sample_failure(conn, started_at, completed_at, error: str) -> None:
+    """Keep the previous payload (the UI keeps showing it, marked stale)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE ops_sample
+               SET ok = FALSE,
+                   error = %s,
+                   in_progress = FALSE,
+                   attempt_started_at = %s,
+                   attempt_finished_at = %s,
+                   updated_at = now()
+             WHERE id = 1
+            """,
+            (error[:2000], started_at, completed_at),
+        )
+
+
+def reset_sample_in_progress(conn) -> None:
+    """A previous sampler process died mid-round; the data is already stale."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE ops_sample
+               SET in_progress = FALSE,
+                   attempt_finished_at = COALESCE(attempt_finished_at, now())
+             WHERE id = 1 AND in_progress
+            """
+        )
+
+
+def read_shared_status(conn=None) -> dict:
+    """Return the stored sample, annotated with age / staleness at read time.
+
+    This intentionally reads *one* row and never touches pg_index,
+    pg_stat_activity or orders, so N tabs x M web workers stay cheap.
+    """
+    own_conn = conn is None
+    if own_conn:
+        conn = connect(autocommit=True)
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT seq,
+                       sampled_at,
+                       completed_at,
+                       payload,
+                       ok,
+                       error,
+                       attempt_started_at,
+                       attempt_finished_at,
+                       in_progress,
+                       extract(EPOCH FROM now() - sampled_at)::float8       AS age_s,
+                       extract(EPOCH FROM now() - attempt_started_at)::float8
+                                                                    AS attempt_age_s,
+                       now()                                        AS read_at
+                  FROM ops_sample
+                 WHERE id = 1
+                """
+            )
+            row = cur.fetchone()
+    finally:
+        if own_conn:
+            conn.close()
+
+    if row is None:
+        row = {}
+
+    payload = row.get("payload")
+    available = isinstance(payload, dict)
+    age_s = row.get("age_s")
+    age_s = float(age_s) if age_s is not None else None
+    ok = bool(row.get("ok"))
+
+    if not available:
+        stale_reason = "no_sample"
+    elif not ok:
+        stale_reason = "sampling_failed"
+    elif age_s is None or age_s > SAMPLE_MAX_AGE_S:
+        stale_reason = "too_old"
+    else:
+        stale_reason = None
+
+    def iso(value):
+        return value.isoformat() if value is not None else None
+
+    meta = {
+        "available": available,
+        "ok": ok,
+        "seq": int(row.get("seq") or 0),
+        "sampled_at": iso(row.get("sampled_at")),
+        "completed_at": iso(row.get("completed_at")),
+        "age_s": _round(age_s),
+        "stale": stale_reason is not None,
+        "stale_reason": stale_reason,
+        "stale_after_s": SAMPLE_MAX_AGE_S,
+        "error": row.get("error"),
+        "in_progress": bool(row.get("in_progress")),
+        "attempt_started_at": iso(row.get("attempt_started_at")),
+        "attempt_finished_at": iso(row.get("attempt_finished_at")),
+        "attempt_age_s": _round(row.get("attempt_age_s")),
+        "read_at": iso(row.get("read_at")),
+    }
+
+    result = dict(payload) if available else {}
+    result["ok"] = True
+    result["available"] = available
+    result["sample"] = meta
+    result["server_time"] = meta["read_at"]
+    return result
+

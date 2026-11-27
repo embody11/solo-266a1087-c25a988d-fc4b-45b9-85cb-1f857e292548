@@ -1,13 +1,17 @@
 """
 Flask operation console for adding an index on orders.created_at online.
 
-The web process is intentionally stateless: every status page / API response is
-reconciled from PostgreSQL catalogs and pg_stat_activity.  Long-lived work
-(held transaction, CREATE/DROP INDEX CONCURRENTLY) runs in worker.py.
+The web process is intentionally stateless.  Status reads come from the shared
+snapshot written by sampler.py (one row in ``ops_sample``), so any number of
+browser tabs and both gunicorn workers reuse the same database collection.
+Index mutations are still judged server-side from live database truth.
+Long-lived work (held transaction, CREATE/DROP INDEX CONCURRENTLY) runs in
+worker.py.
 """
 
 from __future__ import annotations
 
+import json
 import random
 import time
 
@@ -21,10 +25,45 @@ from common import (
     connect,
     ensure_schema,
     collect_status,
+    read_shared_status,
     wait_for_database,
 )
 
 app = Flask(__name__)
+
+# POST routes that return an operation receipt.  Every response gets an
+# ``observed_at`` timestamp taken from the database clock, so the page can
+# require a *newer* sample before letting fresh data replace the receipt.
+RECEIPT_PATHS = {
+    "/api/hold/begin", "/api/hold/commit", "/api/hold/rollback",
+    "/api/orders",
+    "/api/index/create", "/api/index/retry",
+    "/api/index/cancel", "/api/index/cleanup",
+}
+
+
+@app.after_request
+def attach_receipt_time(response):
+    if request.method != "POST" or request.path not in RECEIPT_PATHS:
+        return response
+    if response.status_code >= 500 or not response.is_json:
+        return response
+    data = response.get_json(silent=True)
+    if not isinstance(data, dict) or "observed_at" in data:
+        return response
+    try:
+        conn = connect(autocommit=True, connect_timeout=3)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT clock_timestamp()")
+                data["observed_at"] = cur.fetchone()[0].isoformat()
+        finally:
+            conn.close()
+        response.set_data(json.dumps(data, ensure_ascii=False))
+        response.headers["Content-Type"] = "application/json; charset=utf-8"
+    except Exception:  # noqa: BLE001 - never fail an operation over this
+        pass
+    return response
 
 CUSTOMERS = [
     "北京朝阳门店", "上海浦东客户", "深圳南山买家", "杭州西湖电商",
@@ -55,8 +94,14 @@ def health():
 
 @app.get("/api/status")
 def api_status():
+    """Serve the shared snapshot written by sampler.py.
+
+    Neither browser tabs nor the two gunicorn workers collect the catalogs
+    here; they all read the single ops_sample row.  The response carries
+    sample metadata (seq / sampled_at / stale) so the page can age it locally.
+    """
     try:
-        return jsonify(collect_status())
+        return jsonify(read_shared_status())
     except Exception as exc:  # noqa: BLE001
         return jsonify(ok=False, error={"code": "DB_ERROR",
                                        "message": str(exc)}), 500
@@ -125,11 +170,16 @@ def create_quick_order():
         # Explicit commit: this must succeed even while CIC waits for old tx.
         conn.commit()
         elapsed_ms = round((time.time() - started) * 1000, 1)
+        # Receipt time on the database clock.  The page only lets a later
+        # *sample* (one whose round started after this moment) update status,
+        # so the receipt is never overwritten by data collected before it.
+        cur.execute("SELECT clock_timestamp()")
+        observed_at = cur.fetchone()[0].isoformat()
         return jsonify(ok=True, order={
             "id": oid, "order_no": order_no, "amount": amt,
             "customer_name": cname, "status": status,
             "created_at": created_at,
-        }, elapsed_ms=elapsed_ms)
+        }, elapsed_ms=elapsed_ms, observed_at=observed_at)
     except Exception as exc:  # noqa: BLE001
         if conn is not None:
             try:

@@ -6,6 +6,17 @@
   var state = null;
   var actionPending = {};
 
+  // Shared snapshot as currently *displayed*: the payload plus the moment this
+  // tab received it, so we can age it locally even if the network stalls.
+  var viewSample = null;   // { meta, receivedAt }
+  var latestMeta = null;   // newest sampling metadata seen (may be newer than viewSample)
+  var fetchError = null;
+  var receipt = null;      // operation receipt waiting for a newer sample
+  var receiptHideTimer = null;
+
+  var POLL_MS = 2000;
+  var FALLBACK_STALE_S = 5;
+
   // -------------------------------------------------------------------------
   // API helpers
   // -------------------------------------------------------------------------
@@ -43,7 +54,8 @@
     }, 5200);
   }
 
-  function withButton(id, key, fn) {
+  function withButton(id, key, fn, options) {
+    options = options || {};
     var btn = $(id);
     btn.addEventListener("click", function () {
       if (actionPending[key]) return;
@@ -57,9 +69,16 @@
             var kind = data.reused || data.already_ready || data.already_absent ? "info" : "success";
             toast(data.message, kind);
           }
+          // A successful receipt is shown immediately; status panels keep the
+          // previous sample until a sampling round that *started after* this
+          // receipt completes.
+          registerReceipt(data, options.receiptMessage);
         })
         .catch(function (err) {
           toast(err.message || String(err), "error");
+          // A server-side refusal still returns a receipt with observed_at;
+          // show it (implies "no state change").
+          if (err.data) registerReceipt(err.data, null);
         })
         .finally(function () {
           actionPending[key] = false;
@@ -82,13 +101,13 @@
       toast("暂留订单已提交，其它等待中的建索引流程将继续推进", "success");
       return d;
     });
-  });
+  }, { receiptMessage: "暂留订单已提交" });
   withButton("btn-hold-rollback", "holdRollback", function () {
     return api("/api/hold/rollback", {}).then(function (d) {
       toast("暂留事务已回滚，未提交订单已撤销", "info");
       return d;
     });
-  });
+  }, { receiptMessage: "暂留事务已回滚" });
 
   withButton("btn-quick-order", "quickOrder", function () {
     return api("/api/orders", {}).then(function (d) {
@@ -97,7 +116,9 @@
       box.setAttribute("data-testid", "quick-order-success");
       box.innerHTML = "✅ 新事务已提交：<strong>" + esc(d.order.order_no) +
         "</strong>（id=" + d.order.id + "，" + fmtMoney(d.order.amount) +
-        "），耗时 <strong>" + d.elapsed_ms + " ms</strong>";
+        "），耗时 <strong>" + d.elapsed_ms + " ms</strong>" +
+        '<div class="receipt-hint" data-testid="quick-order-hint">' +
+        "已收到操作回执；表内状态将在操作完成后启动的新一轮采样更新。</div>";
       var qr = $("quick-result");
       qr.innerHTML = "";
       qr.appendChild(box);
@@ -108,20 +129,91 @@
         '<div class="err-box" data-testid="quick-order-error">❌ ' + esc(err.message) + "</div>";
       throw err;
     });
-  });
+  }, { receiptMessage: "新订单已提交" });
 
   withButton("btn-index-create", "create", function () {
     return api("/api/index/create", {});
-  });
+  }, { receiptMessage: "已发起建索引" });
   withButton("btn-index-retry", "retry", function () {
     return api("/api/index/retry", {});
-  });
+  }, { receiptMessage: "已发起重试建索引" });
   withButton("btn-index-cancel", "cancel", function () {
     return api("/api/index/cancel", {});
-  });
+  }, { receiptMessage: "已发送取消信号" });
   withButton("btn-index-cleanup", "cleanup", function () {
     return api("/api/index/cleanup", {});
-  });
+  }, { receiptMessage: "已发起清理" });
+
+  // -------------------------------------------------------------------------
+  // Receipts (operation ack -> wait for a sample started afterwards)
+  // -------------------------------------------------------------------------
+
+  function registerReceipt(data, fallbackMessage) {
+    // Keep the receipt even for 4xx refusals (they carry observed_at): nothing
+    // changed, so its watermark is already satisfied below.
+    if (!data) return;
+    var observed = data.observed_at ? Date.parse(data.observed_at) : NaN;
+    var refused = data.ok === false;
+    // A no-op receipt ("reused in-flight build", "already ready", cancel that
+    // signalled nothing) changed no state, so there is nothing to wait for.
+    var noop = refused ||
+      !!(data.reused || data.already_ready || data.already_absent) ||
+      (data.signalled_pids !== undefined &&
+       !(data.signalled_pids && data.signalled_pids.length) &&
+       !data.canceled_queued);
+    if (receiptHideTimer) { clearTimeout(receiptHideTimer); receiptHideTimer = null; }
+    receipt = {
+      observedAt: isFinite(observed) ? observed : null,
+      message: data.message ||
+        (data.error && data.error.message) ||
+        fallbackMessage || (refused ? "操作被拒绝" : "操作已受理"),
+      kind: noop ? "info" : "success",
+      at: Date.now(),
+      satisfied: noop || !isFinite(observed)
+    };
+    renderReceipt();
+    if (receipt.satisfied) scheduleReceiptHide();
+  }
+
+  function scheduleReceiptHide() {
+    if (receiptHideTimer) clearTimeout(receiptHideTimer);
+    var target = receipt;
+    receiptHideTimer = setTimeout(function () {
+      if (receipt === target) {
+        receipt = null;
+        renderReceipt();
+      }
+    }, 6000);
+  }
+
+  function renderReceipt() {
+    var panel = $("receipt-panel");
+    if (!panel) return;
+    if (!receipt) {
+      panel.className = "receipt-panel hidden";
+      panel.innerHTML = "";
+      return;
+    }
+    var hint;
+    if (receipt.satisfied) {
+      hint = "状态已由操作完成后启动的新采样更新。";
+    } else if (fetchError) {
+      hint = "暂时读不到共享采样，仍显示上一份状态；连接恢复后会自动更新。";
+    } else if (latestMeta && latestMeta.error) {
+      hint = "最近一轮采样失败，仍显示上一份状态；采样恢复后会自动更新。";
+    } else {
+      hint = "已收到操作回执。等待操作完成后启动的新一轮采样刷新状态…";
+    }
+    var cls = receipt.satisfied ? "receipt-done" : "receipt-pending";
+    panel.className = "receipt-panel " + cls;
+    panel.setAttribute("data-testid", "receipt-panel");
+    panel.setAttribute("data-satisfied", receipt.satisfied ? "1" : "0");
+    panel.innerHTML =
+      "<div class='receipt-head'><span class='receipt-dot'></span>" +
+      "<strong>" + (receipt.satisfied ? "状态已刷新" : "操作回执") + "</strong>" +
+      "<span>" + esc(receipt.message) + "</span></div>" +
+      "<div class='receipt-hint'>" + esc(hint) + "</div>";
+  }
 
   // -------------------------------------------------------------------------
   // Rendering
@@ -139,7 +231,8 @@
   }
   function fmtAge(s) {
     if (s === null || s === undefined) return "-";
-    if (s < 60) return s + " 秒";
+    s = Number(s);
+    if (s < 60) return (Math.round(s * 10) / 10) + " 秒";
     var m = Math.floor(s / 60), sec = Math.round(s % 60);
     if (m < 60) return m + " 分 " + sec + " 秒";
     return Math.floor(m / 60) + " 时 " + (m % 60) + " 分";
@@ -170,8 +263,10 @@
       w.textContent = "执行器 worker：在线" +
         (s.worker.info && s.worker.info.host ? "（" + s.worker.info.host + "）" : "");
     } else {
+      // Sampling is independent from the executor, so the sample still shows
+      // the index/order state while the executor is down.
       w.className = "chip chip-bad";
-      w.textContent = "执行器 worker：无心跳（操作可能不会被执行）";
+      w.textContent = "执行器 worker：离线（操作不会被执行，采样仍在继续）";
     }
   }
 
@@ -243,7 +338,7 @@
           (b.command_id ? " · 命令 #" + b.command_id : "") + "</dd>" +
         "<dt>语句时长</dt><dd>" + fmtAge(b.query_age_s) + "</dd>" +
         "<dt>等待事件</dt><dd>" + (b.wait_event_type ? esc(b.wait_event_type) + " / <strong>" + esc(b.wait_event) + "</strong>" : "无（可能正在扫描/排序索引数据）") + "</dd>" +
-        "<dt>当前语句</dt><dd><code>" + esc(b.query || "").slice(0, 300) + "</code></dd>" +
+        "<dt>当前语句</dt><dd><code>" + esc((b.query || "").slice(0, 300)) + "</code></dd>" +
         "</div>";
     } else if (s.cleanup_session) {
       var d = s.cleanup_session;
@@ -406,18 +501,179 @@
   }
 
   // -------------------------------------------------------------------------
-  // Polling
+  // Shared-sample freshness
   // -------------------------------------------------------------------------
 
-  function refresh() {
-    return fetch("/api/status").then(function (r) { return r.json(); }).then(function (s) {
-      if (s && s.ok !== false) render(s);
-    }).catch(function () {
-      $("db-chip").className = "chip chip-bad";
-      $("db-chip").textContent = "无法获取状态（web/数据库？）";
-    });
+  function sampleAgeSeconds() {
+    if (!viewSample) return null;
+    var base = Number(viewSample.meta.age_s || 0);
+    return base + (Date.now() - viewSample.receivedAt) / 1000;
   }
 
+  function freshness() {
+    if (!viewSample) {
+      return { stale: true, reason: "no_sample", age: null, limit: FALLBACK_STALE_S };
+    }
+    var meta = viewSample.meta;
+    var age = sampleAgeSeconds();
+    var limit = Number(meta.stale_after_s) || FALLBACK_STALE_S;
+    var reason = null;
+    if (meta.ok === false) reason = "sampling_failed";
+    else if (age > limit) reason = "too_old";
+    return { stale: !!reason, reason: reason, age: age, limit: limit, meta: meta };
+  }
+
+  function updateFreshness() {
+    var f = freshness();
+    var chip = $("sample-chip");
+    var banner = $("stale-banner");
+    document.documentElement.dataset.stale = f.stale ? "1" : "0";
+
+    // The web/DB link is judged separately from the sample's freshness: the
+    // executor being down does not affect either of them.
+    var db = $("db-chip");
+    if (fetchError) {
+      db.className = "chip chip-bad";
+      db.textContent = "数据库：不可达（Web/数据库连接失败）";
+    } else {
+      db.className = "chip chip-ok";
+      db.textContent = "数据库：已连接";
+    }
+
+    if (!viewSample) {
+      chip.className = "chip chip-unknown";
+      chip.textContent = "共享采样：等待首轮采集…";
+    } else if (f.stale) {
+      chip.className = "chip chip-bad";
+      chip.textContent = "共享采样：已过期" +
+        (f.age !== null ? "（" + fmtAge(f.age) + "前）" : "");
+    } else {
+      chip.className = "chip chip-ok";
+      chip.textContent = "共享采样：seq " + (f.meta.seq || 0) +
+        " · " + fmtAge(f.age) + "前";
+    }
+
+    if (!banner) return;
+    if (!f.stale) {
+      banner.className = "stale-banner hidden";
+      banner.innerHTML = "";
+      return;
+    }
+    if (f.reason === "no_sample" && !fetchError) {
+      // "No sample yet" is a waiting state, not an expired one.
+      banner.className = "stale-banner hidden";
+      banner.innerHTML = "";
+      return;
+    }
+    var detail;
+    if (f.reason === "no_sample") {
+      detail = "尚未收到共享采样，首轮采集完成后会自动显示。";
+    } else if (f.reason === "sampling_failed") {
+      detail = "最近一轮采样失败，页面仍显示上一份状态（seq " +
+        (f.meta.seq || 0) + "，约 " + fmtAge(f.age) + "前）；采样恢复后会自动更新。";
+    } else if (f.meta.in_progress) {
+      detail = "新一轮采样仍在进行（已超过 " + f.limit + " 秒），页面继续显示上一份状态" +
+        "（seq " + (f.meta.seq || 0) + "，约 " + fmtAge(f.age) + "前）；采样完成后会自动更新。";
+    } else {
+      detail = "页面数据距采样开始已超过 " + f.limit +
+        " 秒（约 " + fmtAge(f.age) + "），已标记为过期；采样恢复后会自动更新。";
+    }
+    if (fetchError) detail = "无法读取共享采样（Web/数据库不可达）。" + detail;
+    banner.className = "stale-banner";
+    banner.innerHTML = "<strong>数据已过期</strong><span>" + esc(detail) + "</span>";
+    banner.setAttribute("data-reason", f.reason || "");
+  }
+
+  // -------------------------------------------------------------------------
+  // Polling: one shared DB snapshot, no per-tab catalog scans
+  // -------------------------------------------------------------------------
+
+  function applyStatus(data) {
+    if (!data || data.ok === false) {
+      fetchError = (data && data.error && data.error.message) || "状态接口异常";
+      updateFreshness();
+      renderReceipt();
+      return;
+    }
+    fetchError = null;
+    latestMeta = data.sample || null;
+
+    if (!data.available) {
+      // No payload has ever been stored. Keep the "waiting" presentation.
+      viewSample = null;
+      updateFreshness();
+      updateUnavailableUi();
+      renderReceipt();
+      return;
+    }
+
+    var meta = data.sample || {};
+    var sampledAt = meta.sampled_at ? Date.parse(meta.sampled_at) : NaN;
+
+    if (receipt && !receipt.satisfied && receipt.observedAt !== null) {
+      // Only a round that *started after* the receipt may replace the status
+      // shown for the action; rounds that began earlier are ignored.  A failed
+      // round does not count either (it carries no new payload).
+      if (meta.ok === false || !isFinite(sampledAt) || sampledAt <= receipt.observedAt) {
+        updateFreshness();
+        renderReceipt();
+        return;
+      }
+      receipt.satisfied = true;
+      scheduleReceiptHide();
+    }
+
+    viewSample = { meta: meta, receivedAt: Date.now() };
+    render(data);
+    updateFreshness();
+    renderReceipt();
+  }
+
+  function updateUnavailableUi() {
+    $("worker-chip").className = "chip chip-unknown";
+    $("worker-chip").textContent = "执行器：等待采样…";
+    var badge = $("phase-badge");
+    badge.className = "badge badge-muted";
+    badge.textContent = "等待首轮采样…";
+  }
+
+  var pollTimer = null;
+
+  function schedulePoll() {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, POLL_MS);
+  }
+
+  function poll() {
+    if (document.hidden) {
+      // Background tabs do not poll; refresh immediately when focused again.
+      schedulePoll();
+      return;
+    }
+    refresh().finally(schedulePoll);
+  }
+
+  function refresh() {
+    return fetch("/api/status", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (s) {
+        applyStatus(s);
+      })
+      .catch(function (err) {
+        fetchError = err && err.message ? err.message : "网络错误";
+        updateFreshness();
+        renderReceipt();
+      });
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) refresh();
+  });
+
+  // Age the displayed sample locally between polls (slow sampling / failed
+  // polling must still flip the page to "expired" at 5s).
+  setInterval(updateFreshness, 500);
+
   refresh();
-  setInterval(refresh, 1500);
+  schedulePoll();
 })();

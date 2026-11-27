@@ -13,16 +13,21 @@
       <h1>订单库 · 创建时间索引在线运维台</h1>
       <p class="subtitle">
         <code>CREATE INDEX CONCURRENTLY</code> 在线补索引：构建等待旧事务期间，新订单仍可正常提交。
-        页面状态每次刷新均由 PostgreSQL 系统目录与 <code>pg_stat_activity</code> 实时对账得出。
+        所有标签页与 Web 进程共读同一份数据库采样，页面不各自扫描系统目录。
       </p>
     </div>
     <div class="chips">
       <span id="db-chip" class="chip chip-unknown">数据库：检测中…</span>
       <span id="worker-chip" class="chip chip-unknown">执行器：检测中…</span>
-      <span class="chip chip-muted">自动刷新 1.5s</span>
+      <span id="sample-chip" class="chip chip-unknown" data-testid="sample-chip">共享采样：检测中…</span>
+      <span class="chip chip-muted">共享采样 · 间隔 ≥ 2s</span>
     </div>
   </div>
 </header>
+
+<div id="stale-banner" class="stale-banner hidden" data-testid="stale-banner"></div>
+
+<div id="receipt-panel" class="receipt-panel hidden" data-testid="receipt-panel"></div>
 
 <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
